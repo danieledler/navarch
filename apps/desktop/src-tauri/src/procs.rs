@@ -4,8 +4,8 @@
 
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use std::time::{Duration, Instant};
+use sysinfo::System;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcInfo {
@@ -36,87 +36,131 @@ enum Host {
     Known(Option<String>),
 }
 
+type Pid = i32;
+
+/// Cheap facts about a process, read on every scan.
+#[derive(Clone, Copy, PartialEq)]
+struct Bsd {
+    parent: Pid,
+    /// Start time in µs: a pid reused by another process starts later.
+    start: u64,
+    /// Executable name, which `exec` changes while pid and start time stay.
+    comm: [u8; 16],
+}
+
+/// One process. Its arguments and environment are read once per pid, start time and name.
+struct Proc {
+    bsd: Bsd,
+    claude: bool,
+    resume: Option<String>,
+    host: Host,
+    /// CPU time (ns) at the last sample, and the scan it was taken in.
+    cpu_time: Option<(u64, Instant)>,
+    sampled: u64,
+    cpu: f32,
+}
+
 pub struct ProcTracker {
-    sys: System,
-    /// pid -> (start time, host), read once per process.
-    hosts: HashMap<Pid, (u64, Host)>,
+    procs: HashMap<Pid, Proc>,
+    children: HashMap<Pid, Vec<Pid>>,
     /// Orphaned process trees (root's parent is launchd) and the session that started them.
     detached: Vec<(Pid, String)>,
     /// `claude` processes without `--resume` and the session that started them.
     fresh: Vec<(Pid, String)>,
+    scan: u64,
+    pids: Vec<Pid>,
     args: Vec<u8>,
 }
 
 impl ProcTracker {
     pub fn new() -> Self {
         Self {
-            sys: System::new().expect("sysinfo supports macOS"),
-            hosts: HashMap::new(),
+            procs: HashMap::new(),
+            children: HashMap::new(),
             detached: Vec::new(),
             fresh: Vec::new(),
+            scan: 0,
+            pids: Vec::new(),
             args: Vec::new(),
         }
     }
 
+    /// One `proc_pidinfo` per process for parent, start time and name; arguments and
+    /// environment only for processes not seen before, CPU only inside sessions' trees.
     pub fn refresh(&mut self) {
-        let kind = ProcessRefreshKind::nothing()
-            .with_cpu()
-            .with_cmd(UpdateKind::OnlyIfNotSet)
-            .with_exe(UpdateKind::OnlyIfNotSet);
-        self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-        let procs = self.sys.processes();
-        let children = children_of(procs);
-        self.hosts.retain(|pid, (start, _)| procs.get(pid).is_some_and(|p| p.start_time() == *start));
+        self.scan += 1;
+        list_pids(&mut self.pids);
+        let mut old = std::mem::take(&mut self.procs);
+        self.procs.reserve(self.pids.len());
+        for &pid in &self.pids {
+            let Some(bsd) = bsd_info(pid) else { continue };
+            let p = match old.remove(&pid) {
+                Some(mut p) if p.bsd.start == bsd.start && p.bsd.comm == bsd.comm => {
+                    p.bsd.parent = bsd.parent; // reparented when its parent died
+                    p
+                }
+                _ => Proc::read(pid, bsd, &mut self.args),
+            };
+            self.procs.insert(pid, p);
+        }
+        self.children.clear();
+        for (pid, p) in &self.procs {
+            if p.bsd.parent != 0 {
+                self.children.entry(p.bsd.parent).or_default().push(*pid);
+            }
+        }
         self.detached.clear();
         self.fresh.clear();
-        for (pid, p) in procs {
-            if is_claude(p) && resume_id(p).is_none() && !under_claude(procs, p) {
-                let (_, host) = self.hosts.entry(*pid).or_insert_with(|| (p.start_time(), host_of(*pid, &mut self.args)));
-                if let Host::Known(Some(id)) = host {
-                    self.fresh.push((*pid, id.clone()));
+        let mut roots = Vec::new();
+        for (&pid, p) in &self.procs {
+            if p.claude {
+                if p.resume.is_some() {
+                    roots.push(pid);
+                } else if !under_claude(&self.procs, p) {
+                    if let Host::Known(Some(id)) = &p.host {
+                        self.fresh.push((pid, id.clone()));
+                    }
                 }
                 continue;
             }
-            if p.parent() != Some(Pid::from(1)) || is_claude(p) {
+            if p.bsd.parent != 1 {
                 continue;
             }
             // The first environment that shows, from the root down.
-            let mut stack = vec![*pid];
+            let mut stack = vec![pid];
             while let Some(cur) = stack.pop() {
-                let Some(cp) = procs.get(&cur) else { continue };
-                let (_, host) = self.hosts.entry(cur).or_insert_with(|| (cp.start_time(), host_of(cur, &mut self.args)));
-                match host {
-                    Host::Hidden => stack.extend(children.get(&cur).into_iter().flatten().copied()),
+                let Some(cp) = self.procs.get(&cur) else { continue };
+                match &cp.host {
+                    Host::Hidden => stack.extend(self.children.get(&cur).into_iter().flatten().copied()),
                     Host::Known(Some(id)) => {
-                        self.detached.push((*pid, id.clone()));
+                        self.detached.push((pid, id.clone()));
                         break;
                     }
                     Host::Known(None) => {}
                 }
             }
         }
+        roots.extend(self.fresh.iter().chain(&self.detached).map(|(pid, _)| *pid));
+        let now = Instant::now();
+        let (procs, scan) = (&mut self.procs, self.scan);
+        for root in roots {
+            walk(&self.children, root, |pid| {
+                if let Some(p) = procs.get_mut(&pid) {
+                    p.sample(pid, scan, now);
+                }
+            });
+        }
     }
 
     pub fn sessions(&self) -> Live {
-        let procs = self.sys.processes();
-        let children = children_of(procs);
         let tree = |root: Pid| {
             let mut info = ProcInfo::default();
-            let mut stack = vec![root];
-            let mut guard = 0;
-            while let Some(cur) = stack.pop() {
-                guard += 1;
-                if guard > 5000 {
-                    break;
-                }
-                if let Some(cp) = procs.get(&cur) {
+            walk(&self.children, root, |pid| {
+                if let Some(p) = self.procs.get(&pid) {
                     info.procs += 1;
-                    info.cpu += cp.cpu_usage();
+                    info.cpu += p.cpu;
                 }
-                if let Some(ch) = children.get(&cur) {
-                    stack.extend(ch.iter().copied());
-                }
-            }
+            });
             info
         };
         let add = |map: &mut HashMap<String, ProcInfo>, id: &str, info: ProcInfo| {
@@ -125,14 +169,10 @@ impl ProcTracker {
             e.cpu += info.cpu;
         };
         let mut live = Live::default();
-        for (pid, p) in procs {
-            if !is_claude(p) {
-                continue;
+        for (pid, p) in &self.procs {
+            if let (true, Some(id)) = (p.claude, &p.resume) {
+                add(&mut live.by_cli, id, tree(*pid));
             }
-            let Some(id) = resume_id(p) else {
-                continue;
-            };
-            add(&mut live.by_cli, id, tree(*pid));
         }
         for (pid, host) in &self.fresh {
             add(&mut live.by_host, host, tree(*pid));
@@ -144,42 +184,112 @@ impl ProcTracker {
     }
 }
 
-fn children_of(procs: &HashMap<Pid, sysinfo::Process>) -> HashMap<Pid, Vec<Pid>> {
-    let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
-    for (pid, p) in procs {
-        if let Some(pp) = p.parent() {
-            children.entry(pp).or_default().push(*pid);
+impl Proc {
+    fn read(pid: Pid, bsd: Bsd, buf: &mut Vec<u8>) -> Self {
+        let (claude, resume, host) = read_procargs(pid, buf);
+        Self { bsd, claude, resume, host, cpu_time: None, sampled: 0, cpu: 0.0 }
+    }
+
+    /// CPU % of one core since the last sample (0 on the first).
+    fn sample(&mut self, pid: Pid, scan: u64, now: Instant) {
+        if self.sampled == scan {
+            return; // a nested `claude --resume` is in its parent's tree too
+        }
+        self.sampled = scan;
+        let Some(t) = cpu_time(pid) else { return };
+        if let Some((prev, at)) = self.cpu_time {
+            let dt = now.duration_since(at).as_nanos() as f64;
+            if dt > 0.0 {
+                self.cpu = (t.saturating_sub(prev) as f64 / dt * 100.0) as f32;
+            }
+        }
+        self.cpu_time = Some((t, now));
+    }
+}
+
+/// Every process in the tree under `root`, `root` included.
+fn walk(children: &HashMap<Pid, Vec<Pid>>, root: Pid, mut f: impl FnMut(Pid)) {
+    let mut stack = vec![root];
+    let mut guard = 0;
+    while let Some(cur) = stack.pop() {
+        guard += 1;
+        if guard > 5000 {
+            break;
+        }
+        f(cur);
+        if let Some(ch) = children.get(&cur) {
+            stack.extend(ch.iter().copied());
         }
     }
-    children
-}
-
-fn is_claude(p: &sysinfo::Process) -> bool {
-    p.exe().map(|e| e.to_string_lossy().ends_with("/claude")).unwrap_or(false)
-}
-
-fn resume_id(p: &sysinfo::Process) -> Option<&str> {
-    p.cmd().iter().find_map(|a| a.to_str().and_then(|s| s.strip_prefix("--resume=")))
 }
 
 /// A `claude` run from inside a session (`claude -p` in its shell) inherits the session's
 /// environment and is already counted in that session's tree.
-fn under_claude(procs: &HashMap<Pid, sysinfo::Process>, p: &sysinfo::Process) -> bool {
-    let mut cur = p.parent();
+fn under_claude(procs: &HashMap<Pid, Proc>, p: &Proc) -> bool {
+    let mut cur = p.bsd.parent;
     for _ in 0..64 {
-        let Some(pp) = cur.and_then(|c| procs.get(&c)) else { return false };
-        if is_claude(pp) {
+        let Some(pp) = procs.get(&cur) else { return false };
+        if pp.claude {
             return true;
         }
-        cur = pp.parent();
+        cur = pp.bsd.parent;
     }
     false
 }
 
-/// The session variable from a process's environment as it was at exec (`KERN_PROCARGS2`).
-/// Only that variable is kept, and the buffer is wiped: the rest can hold tokens.
 #[cfg(target_os = "macos")]
-fn host_of(pid: Pid, buf: &mut Vec<u8>) -> Host {
+fn list_pids(buf: &mut Vec<Pid>) {
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Room for processes started between the two calls; a full buffer may have missed some.
+    buf.resize(n.max(0) as usize + 256, 0);
+    let size = (buf.len() * std::mem::size_of::<Pid>()) as libc::c_int;
+    let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), size) };
+    buf.truncate(n.max(0) as usize);
+}
+
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: Pid) -> Option<Bsd> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) } != size {
+        return None; // gone
+    }
+    let info = unsafe { info.assume_init() };
+    Some(Bsd {
+        parent: info.pbi_ppid as Pid,
+        start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        comm: info.pbi_comm.map(|c| c as u8),
+    })
+}
+
+/// Total CPU time in ns.
+#[cfg(target_os = "macos")]
+fn cpu_time(pid: Pid) -> Option<u64> {
+    static NS_PER_TICK: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let ns_per_tick = *NS_PER_TICK.get_or_init(ns_per_tick);
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, info.as_mut_ptr().cast(), size) } != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some((info.pti_total_user.saturating_add(info.pti_total_system) as f64 * ns_per_tick) as u64)
+}
+
+/// Task times are in Mach ticks (not ns on Apple silicon).
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // libc points to the mach2 crate for this call
+fn ns_per_tick() -> f64 {
+    let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+    let rc = unsafe { libc::mach_timebase_info(&mut tb) };
+    if rc == 0 && tb.denom > 0 { tb.numer as f64 / tb.denom as f64 } else { 1.0 }
+}
+
+/// Whether the executable is `claude`, its `--resume=` id, and its session from the
+/// environment as it was at exec (`KERN_PROCARGS2`). Only that variable is kept, and the
+/// buffer is wiped: the rest can hold tokens.
+#[cfg(target_os = "macos")]
+fn read_procargs(pid: Pid, buf: &mut Vec<u8>) -> (bool, Option<String>, Host) {
     if buf.is_empty() {
         let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
         let mut max: libc::c_int = 0;
@@ -187,24 +297,48 @@ fn host_of(pid: Pid, buf: &mut Vec<u8>) -> Host {
         let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 2, (&mut max as *mut libc::c_int).cast(), &mut size, std::ptr::null_mut(), 0) };
         buf.resize(if rc == 0 && max > 0 { max as usize } else { 1 << 20 }, 0);
     }
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.as_u32() as libc::c_int];
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size = buf.len();
     let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
     if rc != 0 {
-        return Host::Known(None); // gone, or another user's
+        return (false, None, Host::Known(None)); // gone, or another user's
     }
-    let host = parse_host(&buf[..size], HOST_VAR);
+    let data = &buf[..size];
+    let (claude, resume) = match split_procargs(data) {
+        Some((exe, args, _)) => (
+            exe.ends_with(b"/claude"),
+            args.iter().find_map(|a| std::str::from_utf8(a.strip_prefix(b"--resume=")?).ok()).map(str::to_string),
+        ),
+        None => (false, None),
+    };
+    let host = parse_host(data, HOST_VAR);
     buf[..size].fill(0);
-    host
+    (claude, resume, host)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn host_of(_pid: Pid, _buf: &mut Vec<u8>) -> Host {
-    Host::Known(None)
+fn list_pids(buf: &mut Vec<Pid>) {
+    buf.clear();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bsd_info(_pid: Pid) -> Option<Bsd> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cpu_time(_pid: Pid) -> Option<u64> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_procargs(_pid: Pid, _buf: &mut Vec<u8>) -> (bool, Option<String>, Host) {
+    (false, None, Host::Known(None))
 }
 
 fn parse_host(data: &[u8], name: &str) -> Host {
-    let mut vars = env_block(data).unwrap_or_default().split(|&b| b == 0).take_while(|kv| !kv.is_empty()).peekable();
+    let env = split_procargs(data).map(|(_, _, env)| env);
+    let mut vars = env.unwrap_or_default().split(|&b| b == 0).take_while(|kv| !kv.is_empty()).peekable();
     if vars.peek().is_none() {
         return Host::Hidden;
     }
@@ -215,18 +349,23 @@ fn parse_host(data: &[u8], name: &str) -> Host {
 }
 
 /// `KERN_PROCARGS2` layout: argc (i32), exec path, NUL padding, argc args, then `KEY=value`s,
-/// each NUL-terminated.
-fn env_block(data: &[u8]) -> Option<&[u8]> {
+/// each NUL-terminated. Returns the exec path, the args and the environment block.
+fn split_procargs(data: &[u8]) -> Option<(&[u8], Vec<&[u8]>, &[u8])> {
     let argc = i32::from_ne_bytes(data.get(..4)?.try_into().ok()?) as usize;
     let mut rest = &data[4..];
-    rest = &rest[memchr::memchr(0, rest)?..];
+    let end = memchr::memchr(0, rest)?;
+    let exe = &rest[..end];
+    rest = &rest[end..];
     while rest.first() == Some(&0) {
         rest = &rest[1..];
     }
+    let mut args = Vec::with_capacity(argc.min(64));
     for _ in 0..argc {
-        rest = rest.get(memchr::memchr(0, rest)? + 1..)?;
+        let end = memchr::memchr(0, rest)?;
+        args.push(&rest[..end]);
+        rest = &rest[end + 1..];
     }
-    Some(rest)
+    Some((exe, args, rest))
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -370,10 +509,10 @@ mod tests {
             .status()
             .unwrap();
         let mut procs = None;
+        // One tracker throughout: if it sees the outer `claude` before `sh` exec'd it, the
+        // new name makes it read the process again.
+        let mut t = ProcTracker::new();
         for _ in 0..30 {
-            // A new tracker each time: one that saw the outer `claude` before `sh` exec'd it
-            // keeps it as `/bin/sh` (the app's `disclaimer` spawns, so has no such window).
-            let mut t = ProcTracker::new();
             t.refresh();
             procs = t.sessions().by_host.get(&id).map(|i| i.procs);
             if procs == Some(2) {
@@ -383,6 +522,30 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(procs, Some(2));
+    }
+
+    /// `cargo test --release refresh_cost -- --ignored --nocapture`: the scanner's per-scan cost.
+    #[test]
+    #[ignore = "timing on this machine"]
+    fn refresh_cost() {
+        let mut t = ProcTracker::new();
+        let first = std::time::Instant::now();
+        t.refresh();
+        let first = first.elapsed();
+        let n = 20;
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            t.refresh();
+        }
+        let live = t.sessions();
+        eprintln!(
+            "first refresh {:?}, then {:?} per refresh; {} resumed, {} fresh, {} detached sessions",
+            first,
+            start.elapsed() / n,
+            live.by_cli.len(),
+            live.by_host.len(),
+            live.detached.len()
+        );
     }
 
     #[test]
