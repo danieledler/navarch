@@ -20,6 +20,8 @@ pub struct AppState {
     pub db: Mutex<rusqlite::Connection>,
     pub db_file: String,
     pub sessions: Arc<Mutex<Vec<scanner::Session>>>,
+    /// Sessions Navarch opened in Claude, and when (scanner.rs `is_unread`).
+    pub opened: Arc<Mutex<std::collections::HashMap<String, i64>>>,
     pub cpu: Mutex<procs::CpuMeter>,
     pub usage: Arc<usage::UsageCache>,
     pub limits: Mutex<limits::Watch>,
@@ -121,12 +123,20 @@ fn notify(app: &tauri::AppHandle, notice: usage::Notice) {
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
-fn start_scanner(app: tauri::AppHandle, db_path: std::path::PathBuf, sessions: Arc<Mutex<Vec<scanner::Session>>>) {
+fn start_scanner(
+    app: tauri::AppHandle,
+    db_path: std::path::PathBuf,
+    sessions: Arc<Mutex<Vec<scanner::Session>>>,
+    opened: Arc<Mutex<std::collections::HashMap<String, i64>>>,
+) {
     std::thread::Builder::new()
         .name("navarch-scanner".into())
         .spawn(move || {
             let mut sc = match db::open(&db_path).and_then(scanner::Scanner::new) {
-                Ok(s) => s,
+                Ok(mut s) => {
+                    s.opened = opened;
+                    s
+                }
                 Err(e) => {
                     eprintln!("navarch: scanner failed to start: {e}");
                     return;
@@ -241,6 +251,7 @@ pub fn run() {
             let keep_awake = awake::load(&conn)?;
             let watch = limits::Watch::new(limits::Files::new(&dir, dev_name().as_deref()), thresholds);
             let sessions = Arc::new(Mutex::new(Vec::new()));
+            let opened = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let port = mobile::port_for(dev_name().is_none(), std::env::var(mobile::PORT_ENV).ok().as_deref());
             let handle = app.handle().clone();
             let mobile = mobile::Mobile::new(&conn, port, Box::new(move |event| {
@@ -250,6 +261,7 @@ pub fn run() {
                 db: Mutex::new(conn),
                 db_file: db_path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                 sessions: sessions.clone(),
+                opened: opened.clone(),
                 cpu: Mutex::new(procs::CpuMeter::new()),
                 usage: Arc::new(usage::UsageCache::new(Some(dir.join(usage::CACHE_FILE)))),
                 limits: Mutex::new(watch),
@@ -263,7 +275,7 @@ pub fn run() {
             if let Err(e) = app.state::<AppState>().awake.set(keep_awake) {
                 eprintln!("keep awake: {e}");
             }
-            start_scanner(app.handle().clone(), db_path, sessions);
+            start_scanner(app.handle().clone(), db_path, sessions, opened);
             start_cpu_sampler(app.handle().clone());
             start_limit_watch(app.handle().clone());
             if app.state::<AppState>().mobile.enabled() {

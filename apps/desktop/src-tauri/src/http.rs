@@ -372,6 +372,7 @@ mod tests {
             db: Mutex::new(c),
             db_file: "memory".into(),
             sessions: Arc::new(Mutex::new(Vec::new())),
+            opened: Arc::default(),
             cpu: Mutex::new(crate::procs::CpuMeter::new()),
             usage: Arc::new(usage),
             limits: Mutex::new(crate::limits::Watch::new(crate::limits::Files::new(&dir, Some("test")), Default::default())),

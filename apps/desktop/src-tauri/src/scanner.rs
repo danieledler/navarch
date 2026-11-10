@@ -2,7 +2,7 @@
 //! (cursor + totals persisted in SQLite), joins live process info, derives status and auto-links
 //! sessions to Navarch tasks.
 
-use crate::claude_unread::UnreadWatch;
+use crate::claude_unread::{claude_frontmost, UnreadWatch};
 use crate::db::{err, now_ms, Res};
 use crate::procs::{ProcInfo, ProcTracker};
 use chrono::{Local, TimeZone};
@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const ACTIVE_GAP_MS: i64 = 5 * 60 * 1000;
@@ -371,13 +372,19 @@ pub fn turn_state(st: &FileState) -> Turn {
     }
 }
 
-/// Whether a session's last reply is unread: Claude's own unread list when it could be read,
-/// otherwise whether the last turn ended after the session was last focused. That fallback is wrong
-/// for a reply that lands while the session is open: Claude only stamps `lastFocusedAt` on a switch.
-pub fn is_unread(claude: Option<&HashSet<String>>, id: &str, last_turn_edge: Option<i64>, last_focused: Option<i64>) -> bool {
-    match claude {
-        Some(ids) => ids.contains(id),
-        None => last_turn_edge.unwrap_or(0) > last_focused.unwrap_or(0),
+/// How long before its file's mtime Claude's list may have missed a change.
+const LIST_MARGIN_MS: i64 = 2000;
+
+/// Whether a session's last reply is unread. `seen` is the last time you looked at the session as far
+/// as Navarch can tell: Claude's `lastFocusedAt` (stamped only when you switch to it), Navarch
+/// opening it, or Claude being frontmost with it selected. Claude's own list decides for replies that
+/// ended before it was last saved, unless you've looked since; Claude saves it about once a minute,
+/// so newer replies, and the case where the list can't be read, go by `seen`.
+pub fn is_unread(list: Option<(&HashSet<String>, i64)>, id: &str, last_turn_edge: Option<i64>, seen: i64) -> bool {
+    let edge = last_turn_edge.unwrap_or(0);
+    match list {
+        Some((ids, saved)) if edge <= saved - LIST_MARGIN_MS => ids.contains(id) && seen <= saved - LIST_MARGIN_MS,
+        _ => edge > seen,
     }
 }
 
@@ -456,6 +463,10 @@ pub struct Scanner {
     files: HashMap<PathBuf, FileState>,
     pub procs: ProcTracker,
     unread: UnreadWatch,
+    /// session id -> when Navarch last opened it in Claude (ms); shared with `open_session`.
+    pub opened: Arc<Mutex<HashMap<String, i64>>>,
+    /// Last scan that found Claude frontmost (ms).
+    front_at: Option<i64>,
 }
 
 impl Scanner {
@@ -484,6 +495,8 @@ impl Scanner {
             files,
             procs: ProcTracker::new(),
             unread: UnreadWatch::new(home.join("Library/Application Support/Claude/Local Storage/leveldb")),
+            opened: Arc::default(),
+            front_at: None,
         })
     }
 
@@ -748,6 +761,10 @@ impl Scanner {
         let empty = FileState::default();
         let since = now_ms() - RATE_WINDOW_MS;
         let rate = |st: &FileState| st.recent.iter().filter(|r| r.0 > since).map(|r| r.1).sum::<i64>();
+        let opened = self.opened.lock().map(|o| o.clone()).unwrap_or_default();
+        let picked = |m: &Meta| m.last_focused_at.max(opened.get(&m.session_id).copied());
+        // The session Claude shows: the one you last switched to there or opened from Navarch.
+        let selected = self.metas.values().filter_map(|(_, m)| m.as_ref()).max_by_key(|m| picked(m)).map(|m| &m.session_id);
         let mut out: Vec<Session> = Vec::new();
         for (_, m) in self.metas.values() {
             let Some(m) = m else { continue };
@@ -778,7 +795,9 @@ impl Scanner {
                 pi.procs += d.procs;
                 pi.cpu += d.cpu;
             }
-            let unread = is_unread(self.unread.ids(), &m.session_id, m.last_turn_edge_at, m.last_focused_at);
+            let front = self.front_at.filter(|_| selected == Some(&m.session_id));
+            let seen = picked(m).max(front).unwrap_or(0);
+            let unread = is_unread(self.unread.list(), &m.session_id, m.last_turn_edge_at, seen);
             let status = derive_status(turn_state(main), running, unread);
             let temp_folder = is_temp_folder(&m.cwd);
             out.push(Session {
@@ -816,12 +835,19 @@ impl Scanner {
         out
     }
 
+    fn refresh_seen(&mut self) {
+        self.unread.refresh();
+        if claude_frontmost() {
+            self.front_at = Some(now_ms());
+        }
+    }
+
     /// Metadata + stored transcript state only (fast; used before the first full parse).
     pub fn scan_quick(&mut self) -> Vec<Session> {
         self.refresh_meta();
         self.refresh_index();
         self.procs.refresh();
-        self.unread.refresh();
+        self.refresh_seen();
         self.build()
     }
 
@@ -830,7 +856,7 @@ impl Scanner {
         self.refresh_meta();
         self.refresh_index();
         self.procs.refresh();
-        self.unread.refresh();
+        self.refresh_seen();
         self.parse_transcripts();
         if let Err(e) = self.auto_link() {
             eprintln!("navarch: auto-link failed: {e}");
@@ -964,13 +990,19 @@ mod tests {
         assert_eq!(derive_status(Turn::Ended, false, false), "idle");
         assert_eq!(derive_status(Turn::Mid, false, true), "stopped");
         assert_eq!(derive_status(Turn::Mid, true, true), "working");
-        // Without Claude's list: a turn that ended after the last focus is unread.
-        assert!(is_unread(None, "local_a", Some(5), Some(3)));
-        assert!(!is_unread(None, "local_a", Some(3), Some(5)));
-        // With it, the list decides: a reply that landed while the session was open is read.
-        let claude: HashSet<String> = ["local_b".to_string()].into();
-        assert!(!is_unread(Some(&claude), "local_a", Some(5), Some(3)));
-        assert!(is_unread(Some(&claude), "local_b", Some(3), Some(5)));
+        // Without Claude's list: a reply after you last looked is unread.
+        assert!(is_unread(None, "local_a", Some(5), 3));
+        assert!(!is_unread(None, "local_a", Some(3), 5));
+        // With it, the list decides replies from before its save (at 100 s)...
+        let ids: HashSet<String> = ["local_b".to_string()].into();
+        let list = Some((&ids, 100_000));
+        assert!(!is_unread(list, "local_a", Some(50_000), 10_000), "landed while open: read");
+        assert!(is_unread(list, "local_b", Some(50_000), 60_000), "marked unread: unread");
+        // ...unless you looked after the save (switched, opened from Navarch, Claude frontmost).
+        assert!(!is_unread(list, "local_b", Some(50_000), 101_000));
+        // Replies since the save go by when you last looked.
+        assert!(is_unread(list, "local_a", Some(120_000), 110_000));
+        assert!(!is_unread(list, "local_a", Some(120_000), 121_000));
 
         // waiting state after AskUserQuestion
         let mut st2 = FileState::default();

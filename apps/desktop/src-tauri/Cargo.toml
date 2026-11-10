@@ -40,10 +40,10 @@ snap = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 # Reads detached session jobs' environment (procs.rs).
 libc = "0.2"
-# Dev builds recolour the Dock icon (lib.rs).
+# Dev builds recolour the Dock icon (lib.rs); the scanner asks whether Claude is frontmost (claude_unread.rs).
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

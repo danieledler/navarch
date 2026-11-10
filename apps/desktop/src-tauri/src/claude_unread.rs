@@ -4,6 +4,10 @@
 //! `epitaxy-unread-v1`: `{"state":{"unreadIds":["local_…"],"explicitUnreadIds":[…]},"version":0}`.
 //! Internal and undocumented, so when it can't be read the scanner falls back to timestamps.
 //!
+//! Chromium saves Local Storage at most once a minute, so the list on disk can be up to a minute
+//! behind Claude. `list` returns when it was saved; the scanner fills the gap with what it can see
+//! sooner (focus, Navarch opening a session, Claude being the frontmost app: `claude_frontmost`).
+//!
 //! Strictly read-only: we never open the database (that takes its LOCK and may write). We parse
 //! its tables (`.ldb`, snappy-compressed blocks) and write-ahead logs (`.log`) ourselves and keep
 //! the record of the key with the highest sequence number. Tables never change once written, so
@@ -28,7 +32,8 @@ pub struct UnreadWatch {
     dir: PathBuf,
     /// file name -> (len, mtime, newest record of KEY in it)
     files: HashMap<String, (u64, Option<SystemTime>, Rec)>,
-    ids: Option<HashSet<String>>,
+    /// Unread ids and when they were saved (newest file mtime, ms).
+    ids: Option<(HashSet<String>, i64)>,
     /// Files changed since `ids` was last computed.
     dirty: bool,
 }
@@ -38,9 +43,10 @@ impl UnreadWatch {
         Self { dir, files: HashMap::new(), ids: None, dirty: false }
     }
 
-    /// Claude's unread session ids as of the last `refresh`, or None when the list can't be read.
-    pub fn ids(&self) -> Option<&HashSet<String>> {
-        self.ids.as_ref()
+    /// Claude's unread session ids and when they were saved (ms) as of the last `refresh`, or None
+    /// when the list can't be read.
+    pub fn list(&self) -> Option<(&HashSet<String>, i64)> {
+        self.ids.as_ref().map(|(ids, saved)| (ids, *saved))
     }
 
     /// Re-reads the files that changed since the last call.
@@ -88,10 +94,30 @@ impl UnreadWatch {
         }
     }
 
-    fn compute(&self) -> Option<HashSet<String>> {
+    fn compute(&self) -> Option<(HashSet<String>, i64)> {
         let (_, value) = self.files.values().filter_map(|(_, _, r)| r.as_ref()).max_by_key(|(seq, _)| *seq)?;
-        parse_ids(&decode(value.as_deref()?)?)
+        let saved = self.files.values().filter_map(|(_, m, _)| *m).max()?;
+        let saved = saved.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis() as i64;
+        Some((parse_ids(&decode(value.as_deref()?)?)?, saved))
     }
+}
+
+const CLAUDE_BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
+
+/// Whether the Claude desktop app is the frontmost app. One cheap AppKit call; Apple documents
+/// `frontmostApplication` as safe to read from background threads.
+#[cfg(target_os = "macos")]
+pub fn claude_frontmost() -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let id = ws.frontmostApplication().and_then(|app| app.bundleIdentifier());
+        id.is_some_and(|id| id.to_string() == CLAUDE_BUNDLE_ID)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn claude_frontmost() -> bool {
+    false
 }
 
 /// A Local Storage value: a leading 0 means UTF-16LE, 1 means Latin-1.
@@ -392,7 +418,7 @@ mod tests {
     }
 
     fn ids(w: &UnreadWatch) -> Option<Vec<String>> {
-        w.ids().map(|s| {
+        w.list().map(|(s, _)| {
             let mut v: Vec<String> = s.iter().cloned().collect();
             v.sort();
             v
@@ -409,6 +435,8 @@ mod tests {
         fs::write(d.join("000005.ldb"), table_file(10, Some(latin1(A)))).unwrap();
         w.refresh();
         assert_eq!(ids(&w), Some(vec!["local_a".into(), "local_x".into()]));
+        let saved = w.list().unwrap().1;
+        assert!((crate::db::now_ms() - saved).abs() < 60_000, "saved at the file's mtime");
 
         // A log with a newer UTF-16 value overrides the table.
         fs::write(d.join("000007.log"), log_file(&[(19, Some(latin1(A))), (20, Some(utf16(B)))])).unwrap();

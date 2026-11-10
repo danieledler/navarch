@@ -205,7 +205,11 @@ pub async fn open_new_session(state: S<'_>, folder: String, prompt: String, task
 }
 
 #[tauri::command]
-pub async fn open_session(session_id: String) -> Res<()> {
+pub async fn open_session(state: S<'_>, session_id: String) -> Res<()> {
+    // Opening it means you'll see its reply: the scanner counts it read without waiting for Claude.
+    if let Ok(mut o) = state.opened.lock() {
+        o.insert(session_id.clone(), db::now_ms());
+    }
     run_open(&[&format!("claude://code/continue?session={}", urlenc(&session_id))])
 }
 
