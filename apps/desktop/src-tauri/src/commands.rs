@@ -225,12 +225,16 @@ pub async fn get_sessions(state: S<'_>) -> Res<Vec<Session>> {
 
 #[tauri::command]
 pub async fn get_system_stats(state: S<'_>) -> Res<SystemStats> {
+    crate::cpu_wanted(false);
     Ok(state.cpu.lock().map_err(db::err)?.stats())
 }
 
 #[tauri::command]
 pub async fn get_cpu_history(state: S<'_>) -> Res<Vec<CpuSample>> {
-    Ok(state.cpu.lock().map_err(db::err)?.history())
+    crate::cpu_wanted(true);
+    // The last 10 minutes: samples come every 2 s to 1 min depending on who's looking.
+    let since = db::now_ms() - 10 * 60 * 1000;
+    Ok(state.cpu.lock().map_err(db::err)?.history().into_iter().filter(|s| s.t >= since).collect())
 }
 
 /// Which code this binary was built from, stamped by build.rs.

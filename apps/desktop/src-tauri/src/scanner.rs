@@ -812,7 +812,8 @@ impl Scanner {
                 status: status.to_string(),
                 running,
                 procs: pi.procs,
-                cpu: (pi.cpu as f64 * 10.0).round() / 10.0,
+                // Whole percents, as the UI shows them, so the list (and the UI) changes less often.
+                cpu: (pi.cpu as f64).round(),
                 last_prompt: main.last_prompt(),
                 last_reply: main.last_reply.clone(),
                 tokens,

@@ -18,7 +18,11 @@ export function CpuPopover({ anchor, onClose }: { anchor: React.RefObject<HTMLEl
   const [history, setHistory] = useState<CpuSample[]>([]);
   useEffect(() => {
     let live = true;
-    const load = () => api.getCpuHistory().then((h) => live && setHistory(h), () => {});
+    // Live while you watch: the history and the numbers above it, every 2 s.
+    const load = () => {
+      api.getCpuHistory().then((h) => live && setHistory(h), () => {});
+      api.getSystemStats().then((sys) => live && useStore.setState({ sys }), () => {});
+    };
     load();
     const t = setInterval(load, 2000);
     return () => {

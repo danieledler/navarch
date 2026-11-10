@@ -12,7 +12,8 @@ pub mod tailscale;
 pub mod usage;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
 
@@ -165,16 +166,51 @@ fn start_scanner(
         .expect("spawn scanner thread");
 }
 
+/// When the UI last asked for CPU numbers (ms): the CPU popover's history, polled every 2 s while
+/// it's open, and the status bar's stats, polled every 10 s while a window shows.
+static CPU_WATCHED_AT: AtomicI64 = AtomicI64::new(0);
+static CPU_SHOWN_AT: AtomicI64 = AtomicI64::new(0);
+static CPU_SAMPLER: OnceLock<std::thread::Thread> = OnceLock::new();
+
+/// Sample every 2 s while you watch the CPU popover, every 10 s while the status bar shows, and
+/// every minute otherwise, which keeps the popover's 10-minute history filled.
+fn cpu_interval() -> Duration {
+    let now = db::now_ms();
+    if now - CPU_WATCHED_AT.load(Ordering::Relaxed) < 6_000 {
+        procs::CPU_SAMPLE_INTERVAL
+    } else if now - CPU_SHOWN_AT.load(Ordering::Relaxed) < 25_000 {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+/// The UI asked for CPU numbers (`watched`: the popover); wake the sampler if it's now due.
+pub fn cpu_wanted(watched: bool) {
+    let at = if watched { &CPU_WATCHED_AT } else { &CPU_SHOWN_AT };
+    at.store(db::now_ms(), Ordering::Relaxed);
+    if let Some(t) = CPU_SAMPLER.get() {
+        t.unpark();
+    }
+}
+
 fn start_cpu_sampler(app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("navarch-cpu".into())
         .spawn(move || {
+            let _ = CPU_SAMPLER.set(std::thread::current());
             std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+            let mut last: Option<std::time::Instant> = None;
             loop {
-                if let Ok(mut m) = app.state::<AppState>().cpu.lock() {
-                    m.sample();
+                let every = cpu_interval();
+                if last.is_none_or(|t| t.elapsed() >= every) {
+                    if let Ok(mut m) = app.state::<AppState>().cpu.lock() {
+                        m.sample();
+                    }
+                    last = Some(std::time::Instant::now());
                 }
-                std::thread::sleep(procs::CPU_SAMPLE_INTERVAL);
+                // Woken early by `cpu_wanted` when the popover opens.
+                std::thread::park_timeout(last.map_or(every, |t| every.saturating_sub(t.elapsed())));
             }
         })
         .expect("spawn cpu sampler thread");

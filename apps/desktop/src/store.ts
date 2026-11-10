@@ -249,7 +249,17 @@ export const useStore = create<State>((set, get) => ({
         if (s.launchPath && !known.has(s.id))
           get().toast(`Claude started “${s.title || "the new session"}” in a temporary folder. Move it to ${baseName(s.launchPath)} in Claude.`);
     };
-    api.onSessions(setSessions);
+    // While no window shows, keep only the newest list and render it when one does.
+    let hiddenSessions: Session[] | null = null;
+    api.onSessions((list) => {
+      if (document.hidden) hiddenSessions = list;
+      else setSessions(list);
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden || !hiddenSessions) return;
+      setSessions(hiddenSessions);
+      hiddenSessions = null;
+    });
     // A paired phone changed tasks over the phone API.
     api.onSnapshotChanged(() => {
       get().reload().catch(() => {});
@@ -277,6 +287,7 @@ export const useStore = create<State>((set, get) => ({
     document.addEventListener("focusout", () => setTimeout(syncUndoMenu));
     syncUndoMenu();
     const tickSys = async () => {
+      if (document.hidden) return;
       try {
         set({ sys: await api.getSystemStats() });
       } catch {
@@ -284,8 +295,10 @@ export const useStore = create<State>((set, get) => ({
       }
     };
     tickSys();
-    setInterval(tickSys, 2000);
-    setInterval(async () => setSessions(await api.getSessions()), 15000);
+    // Every 10 s while a window shows, none while hidden (the CPU popover polls every 2 s itself).
+    // Sessions need no poll: the scanner sends them whenever they change.
+    setInterval(tickSys, 10_000);
+    document.addEventListener("visibilitychange", tickSys);
     // Cheap: this reads Navarch's cache, which asks Anthropic every 10 minutes, sooner near a threshold.
     get().refreshUsage(false);
     setInterval(() => get().refreshUsage(false), 60 * 1000);
