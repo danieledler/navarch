@@ -76,6 +76,10 @@ export interface Api {
   /** Phone access changed behind the UI's back: a phone paired, the pairing code locked, the server stopped. */
   onMobileChanged(cb: () => void): () => void;
   getMobileAccess(): Promise<MobileAccess>;
+  /** Whether Navarch keeps the Mac from sleeping while idle (the screen may still turn off). Off until turned on, across restarts. */
+  getKeepAwake(): Promise<boolean>;
+  /** Takes or releases that hold and saves the choice; resolves to the new state. */
+  setKeepAwake(on: boolean): Promise<boolean>;
   /** Starts or stops the phone API on 127.0.0.1 and saves the setting; the first enable creates the token. */
   setMobileAccess(enabled: boolean | null, publicUrl: string): Promise<MobileAccess>;
   /** A single-use code, valid 10 minutes, that a phone trades for the token. Fails while access is off. */
@@ -181,6 +185,8 @@ function tauriApi(): Api {
     onSnapshotChanged: (cb) => listenBare("snapshot-changed", cb),
     onMobileChanged: (cb) => listenBare("mobile-changed", cb),
     getMobileAccess: () => call("get_mobile_access"),
+    getKeepAwake: () => call("get_keep_awake"),
+    setKeepAwake: (on) => call("set_keep_awake", { on }),
     setMobileAccess: (enabled, publicUrl) => call("set_mobile_access", { enabled, publicUrl }),
     newPairingCode: () => call("new_pairing_code"),
     resetMobileToken: () => call("reset_mobile_token"),

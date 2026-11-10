@@ -376,6 +376,7 @@ mod tests {
             usage: Arc::new(usage),
             limits: Mutex::new(crate::limits::Watch::new(crate::limits::Files::new(&dir, Some("test")), Default::default())),
             mobile,
+            awake: crate::awake::KeepAwake::new("Navarch http test".into()),
         };
         T { st: Arc::new(st), changes, mobile_changes }
     }

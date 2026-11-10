@@ -68,6 +68,7 @@ export function mockApi(): Api {
   let limitAlerts: LimitAlerts = { fiveHour: 95, sevenDay: 99, active: null, hookInstalled: false, live: false };
   // A pretend phone server: nothing listens, but the popover shows every state. ?mobile=paired starts it on and paired.
   const pairedMode = new URLSearchParams(location.search).get("mobile") === "paired";
+  let keepAwake = false;
   let mobile: MobileAccess = {
     enabled: pairedMode, running: pairedMode, port: 47821, publicUrl: pairedMode ? "https://mac.tail1234.ts.net" : "",
     error: null, pairedAt: pairedMode ? new Date(Date.now() - 2 * 864e5).toISOString() : null,
@@ -344,6 +345,8 @@ export function mockApi(): Api {
     },
     onMobileChanged: () => () => {},
     getMobileAccess: async () => ({ ...mobile }),
+    getKeepAwake: async () => keepAwake,
+    setKeepAwake: async (on) => (keepAwake = on),
     setMobileAccess: async (on, publicUrl) => {
       const enabled = on ?? mobile.enabled;
       const url = publicUrl.trim();

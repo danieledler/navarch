@@ -1,3 +1,4 @@
+pub mod awake;
 pub mod claude_unread;
 mod commands;
 pub mod db;
@@ -23,6 +24,7 @@ pub struct AppState {
     pub usage: Arc<usage::UsageCache>,
     pub limits: Mutex<limits::Watch>,
     pub mobile: mobile::Mobile,
+    pub awake: awake::KeepAwake,
 }
 
 /// The managed state reached through the app handle, for the phone server (mobile.rs).
@@ -236,6 +238,7 @@ pub fn run() {
             let db_path = database_path(&dir)?;
             let conn = db::open(&db_path)?;
             let thresholds = limits::load(&conn)?;
+            let keep_awake = awake::load(&conn)?;
             let watch = limits::Watch::new(limits::Files::new(&dir, dev_name().as_deref()), thresholds);
             let sessions = Arc::new(Mutex::new(Vec::new()));
             let port = mobile::port_for(dev_name().is_none(), std::env::var(mobile::PORT_ENV).ok().as_deref());
@@ -251,7 +254,15 @@ pub fn run() {
                 usage: Arc::new(usage::UsageCache::new(Some(dir.join(usage::CACHE_FILE)))),
                 limits: Mutex::new(watch),
                 mobile,
+                awake: awake::KeepAwake::new(match dev_name() {
+                    Some(dev) => format!("Navarch ({dev} dev build) keeps this Mac awake for Claude sessions"),
+                    None => "Navarch keeps this Mac awake for Claude sessions".into(),
+                }),
             });
+            // Off until the status bar's coffee cup turns it on; the choice outlasts a restart.
+            if let Err(e) = app.state::<AppState>().awake.set(keep_awake) {
+                eprintln!("keep awake: {e}");
+            }
             start_scanner(app.handle().clone(), db_path, sessions);
             start_cpu_sampler(app.handle().clone());
             start_limit_watch(app.handle().clone());
@@ -304,6 +315,8 @@ pub fn run() {
             commands::sign_in_claude,
             commands::get_limit_alerts,
             commands::set_limit_thresholds,
+            commands::get_keep_awake,
+            commands::set_keep_awake,
             commands::get_mobile_access,
             commands::set_mobile_access,
             commands::new_pairing_code,

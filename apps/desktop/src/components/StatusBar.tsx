@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { TriangleAlert } from "lucide-react";
+import { Coffee, TriangleAlert } from "lucide-react";
 import { useStore } from "../store";
 import { fmtUntil, relTime } from "../lib/format";
 import { fmtSignInEnd, signInEndsSoon, usagePaces, type Pace } from "../lib/pace";
@@ -21,8 +21,11 @@ export function StatusBar() {
   const [phoneOpen, setPhoneOpen] = useState(false);
   const [phone, setPhone] = useState<MobileAccess | null>(null);
   const [build, setBuild] = useState<BuildInfo | null>(null);
+  const [awake, setAwake] = useState<boolean | null>(null);
+  const toast = useStore((s) => s.toast);
   useEffect(() => {
     api.getBuildInfo().then(setBuild, () => {});
+    api.getKeepAwake().then(setAwake, () => {});
     const fetchPhone = () => api.getMobileAccess().then(setPhone, () => {});
     fetchPhone();
     return api.onMobileChanged(fetchPhone);
@@ -33,6 +36,14 @@ export function StatusBar() {
   const waiting = count("needs_input");
   const unread = count("unread");
   const paces = usagePaces(usage);
+  const toggleAwake = () =>
+    api.setKeepAwake(!awake).then(
+      (on) => {
+        setAwake(on);
+        toast(on ? "Keeping this Mac awake" : "This Mac can sleep when idle again");
+      },
+      (e) => toast(`Keep awake: ${e}`, undefined, "error"),
+    );
 
   const win = (label: string, w: UsageWindow | null, pace: Pace | null) =>
     w ? (
@@ -92,6 +103,22 @@ export function StatusBar() {
         </button>
       )}
       {cpuOpen && <CpuPopover anchor={cpuRef} onClose={() => setCpuOpen(false)} />}
+      {awake !== null && (
+        <button
+          type="button"
+          className="sb-item sb-btn awake"
+          title={
+            awake
+              ? "Keeping this Mac awake: it won't sleep while idle with the lid open, so sessions keep working and stay reachable. The screen can still turn off.\nClick to let it sleep"
+              : "This Mac can sleep when idle, which pauses running sessions\nClick to keep it awake"
+          }
+          aria-label="Keep this Mac awake"
+          aria-pressed={awake}
+          onClick={toggleAwake}
+        >
+          <Coffee size={13} className={`awake-icon is-${awake ? "on" : "off"}`} aria-hidden />
+        </button>
+      )}
       <button
         ref={phoneRef}
         type="button"

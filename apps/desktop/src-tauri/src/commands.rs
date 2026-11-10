@@ -305,6 +305,20 @@ pub async fn set_limit_thresholds(state: S<'_>, thresholds: Thresholds) -> Res<l
     Ok(w.status())
 }
 
+/// Whether Navarch holds its assertion against idle sleep (awake.rs).
+#[tauri::command]
+pub async fn get_keep_awake(state: S<'_>) -> Res<bool> {
+    Ok(state.awake.on())
+}
+
+#[tauri::command]
+/// Also saves the choice for the next launch.
+pub async fn set_keep_awake(state: S<'_>, on: bool) -> Res<bool> {
+    let on = state.awake.set(on)?;
+    with_db!(state, |c| crate::awake::save(c, on))?;
+    Ok(on)
+}
+
 #[tauri::command]
 pub async fn get_mobile_access(state: S<'_>) -> Res<MobileAccess> {
     Ok(state.mobile.access())

@@ -622,6 +622,10 @@ kbd {
 .up-signin { display: flex; flex-direction: column; gap: 6px; }
 .up-signin .hint { margin: 0; }
 
+/* ---------- keep awake (coffee cup) ---------- */
+.awake-icon.is-off { color: var(--muted); }
+.awake-icon.is-on { color: var(--green); }
+
 /* ---------- phone access popover ---------- */
 .phone-icon.is-off { color: var(--muted); }
 .phone-icon.is-on { color: var(--green); }
