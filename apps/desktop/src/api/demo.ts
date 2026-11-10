@@ -384,6 +384,21 @@ export function demoPush(root: string, branch: string): string {
   return n ? `Pushed ${n === 1 ? "1 commit" : `${n} commits`} to ${b.remoteRef}` : `Nothing to push: ${b.remoteRef} has every commit of ${branch}`;
 }
 
+/** Demo branches pulled in this page load, as `${root}\n${branch}` (demoPull). */
+const demoPulled = new Set<string>();
+
+/** A pull of a demo branch (dev mock only): fetches, then fast-forwards; a diverged branch is refused. */
+export function demoPull(root: string, branch: string): string {
+  const b = demoRepoOverview(root)?.branches.find((x) => x.name === branch);
+  if (!b?.local || !b.remoteRef) throw `Nothing to pull: ${branch} has no remote side`;
+  demoFetch(root);
+  const n = b.unpulled || b.githubNew || (b.newerOnGitHub ? 1 : 0);
+  if (!n) return `Already up to date: ${branch} has every commit of ${b.remoteRef}`;
+  if (b.unpushed) throw `${branch} has diverged from ${b.remoteRef} (${b.unpushed} of its own, ${n} new there): Pull only fast-forwards, so rebase or merge it yourself`;
+  demoPulled.add(`${root}\n${branch}`);
+  return `Pulled ${n === 1 ? "1 commit" : `${n} commits`} into ${branch}`;
+}
+
 /** The repo behind a demo project folder (or a folder inside it), as `get_repo_overview` would report it. */
 export function demoRepoOverview(path: string): RepoOverview | null {
   const now = Date.now();
@@ -472,7 +487,9 @@ export function demoRepoOverview(path: string): RepoOverview | null {
   ): RepoOverview => {
     const pushed = (w: Worktree): Worktree =>
       w.branch && demoPushed.has(`${root}\n${w.branch}`) ? { ...w, unpushed: 0, commitsUnpushed: [] } : w;
-    o = { ...o, main: o.main && pushed(o.main), worktrees: o.worktrees.map(pushed) };
+    const pulled = (w: Worktree): Worktree =>
+      w.branch && demoPulled.has(`${root}\n${w.branch}`) ? { ...pushed(w), behindUpstream: 0 } : pushed(w);
+    o = { ...o, main: o.main && pulled(o.main), worktrees: o.worktrees.map(pulled) };
     const out = [o.main, ...o.worktrees].flatMap((w): Branch[] =>
       w?.branch
         ? [br(w.branch, w.head, w.subject, w.committedAt, {
@@ -482,6 +499,7 @@ export function demoRepoOverview(path: string): RepoOverview | null {
         : [],
     );
     const branches = [...out, ...extra]
+      .map((b) => (demoPulled.has(`${root}\n${b.name}`) ? { ...b, unpulled: 0, newerOnGitHub: false, githubNew: null } : b))
       .map((b) => (o.github ? { ...b, onGitHub: b.onGitHub ?? (!!b.remoteRef && !b.upstreamGone) } : b))
       .sort((a, b) => Number(b.name === o.base) - Number(a.name === o.base) || b.committedAt - a.committedAt);
     return { ...o, branches, branchCount: branches.length, remote, fetchedAt: fetchedAt ?? (o.fetchedAt !== undefined ? o.fetchedAt : remote ? m(25) : null) };

@@ -71,6 +71,8 @@ interface State extends UIPrefs {
   fetching: Record<string, true | undefined>;
   /** Branches with a `git push` running (pushBranch), by `pushKey(root, branch)`. */
   pushing: Record<string, true | undefined>;
+  /** Branches with a pull running (pullBranch), by `pushKey(root, branch)`; their repo is in `fetching` too. */
+  pulling: Record<string, true | undefined>;
   init: () => Promise<void>;
   reload: () => Promise<void>;
   /** Run a backend mutation, reload the snapshot, and surface errors as toasts. */
@@ -102,6 +104,9 @@ interface State extends UIPrefs {
   /** Push local branch `branch` of the repo whose main checkout is `root` to its upstream (fast-forward only; one
    *  at a time per branch), toast the outcome, then reload the overview. */
   pushBranch: (root: string, branch: string) => Promise<void>;
+  /** Pull local branch `branch` of the repo whose main checkout is `root`: fetch, then fast-forward (one at a time
+   *  per repo, as it fetches: the repo is in `fetching` meanwhile), toast the outcome, then reload the overview. */
+  pullBranch: (root: string, branch: string) => Promise<void>;
   setRepoPanel: (p: Partial<RepoPanelPrefs>) => void;
   /** Look for the git repos of a project folder. Fails silently (the old list stays); one at a time per folder. */
   findRepos: (projectPath: string) => Promise<void>;
@@ -233,6 +238,7 @@ export const useStore = create<State>((set, get) => ({
   ...readRepoCache(),
   fetching: {},
   pushing: {},
+  pulling: {},
 
   init: async () => {
     if (started) return; // StrictMode runs effects twice in dev
@@ -482,6 +488,24 @@ export const useStore = create<State>((set, get) => ({
       await get().loadRepo(root, true);
     } catch (e) {
       get().toast(`Couldn’t push ${branch}: ${e}`, undefined, "error");
+    } finally {
+      busy(false);
+    }
+  },
+  pullBranch: async (root, branch) => {
+    const key = pushKey(root, branch);
+    if (get().pulling[key] || get().fetching[root]) return;
+    const busy = (on: boolean) =>
+      set((s) => ({ pulling: { ...s.pulling, [key]: on || undefined }, fetching: { ...s.fetching, [root]: on || undefined } }));
+    busy(true);
+    try {
+      get().toast(await api.gitPull(root, branch));
+    } catch (e) {
+      get().toast(`Couldn’t pull ${branch}: ${e}`, undefined, "error");
+    }
+    try {
+      // Also after a refusal: the fetch may have moved the remote-tracking refs first.
+      await get().loadRepo(root, true);
     } finally {
       busy(false);
     }

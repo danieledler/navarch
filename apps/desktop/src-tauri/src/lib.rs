@@ -378,6 +378,7 @@ pub fn run() {
             commands::find_repos,
             commands::git_fetch,
             commands::git_push,
+            commands::git_pull,
             commands::open_url,
             set_undo_menu,
         ])

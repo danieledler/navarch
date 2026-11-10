@@ -52,6 +52,12 @@ export interface Api {
    *  no tags. Refuses a branch never pushed, one whose upstream is gone, and one behind its remote side. No prompts;
    *  60 s timeout. Resolves with e.g. "Pushed 3 commits to origin/x"; rejects with git's error. */
   gitPush(root: string, branch: string): Promise<string>;
+  /** Pulls local branch `branch` of the repo whose main checkout is `root`: `git fetch --prune` of its remote side's
+   *  remote (as gitPush finds it), then a fast-forward to it. Never merges or rebases: refuses a branch with commits
+   *  of its own (diverged). Where it's checked out, its files follow (`git merge --ff-only`), refused when uncommitted
+   *  changes are in the way. No prompts; 60 s timeouts. Resolves with e.g. "Pulled 3 commits into x"; rejects with
+   *  why not. */
+  gitPull(root: string, branch: string): Promise<string>;
   /** Opens a https://github.com/ link in the default browser. */
   openUrl(url: string): Promise<void>;
   revealPath(path: string): Promise<void>;
@@ -152,6 +158,7 @@ function tauriApi(): Api {
     findRepos: (path) => call("find_repos", { path }),
     gitFetch: (root) => call("git_fetch", { root }),
     gitPush: (root, branch) => call("git_push", { root, branch }),
+    gitPull: (root, branch) => call("git_pull", { root, branch }),
     openUrl: (url) => call("open_url", { url }),
     getSessions: () => call("get_sessions"),
     getSystemStats: () => call("get_system_stats"),

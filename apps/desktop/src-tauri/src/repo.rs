@@ -976,27 +976,15 @@ pub fn git_push(root: &str, branch: &str) -> Result<String, String> {
     if branch.is_empty() || !exists(&local) {
         return Err(format!("No local branch {branch}"));
     }
-    // The upstream's remote-tracking ref; empty without one.
-    let upstream = git(root, &["for-each-ref", "--format=%(upstream)", &local]).unwrap_or_default().trim().to_string();
-    let cfg = |k: &str| git(root, &["config", &format!("branch.{branch}.{k}")]).map(|s| s.trim().to_string());
-    let (remote, dst, tracking) = match (upstream.is_empty(), cfg("remote"), cfg("merge")) {
-        (false, Some(remote), Some(merge)) if remote != "." => {
-            if !exists(&upstream) {
-                let short = upstream.strip_prefix("refs/remotes/").unwrap_or(&upstream);
-                return Err(format!("{short} is gone (deleted on the remote?); not pushing {branch} there again"));
-            }
-            (remote, merge, upstream)
-        }
-        _ => {
-            let remote = git(root, &["remote", "-v"]).as_deref().and_then(github_remote).ok_or("No remote to push to")?;
-            let tracking = format!("refs/remotes/{remote}/{branch}");
-            if !exists(&tracking) {
-                return Err(format!("{branch} was never pushed: no {remote}/{branch} here"));
-            }
-            (remote, local.clone(), tracking)
-        }
-    };
+    let RemoteSide { remote, dst, tracking, upstream } = remote_side(root, branch).ok_or("No remote to push to")?;
     let short = tracking.strip_prefix("refs/remotes/").unwrap_or(&tracking).to_string();
+    if !exists(&tracking) {
+        return Err(if upstream {
+            format!("{short} is gone (deleted on the remote?); not pushing {branch} there again")
+        } else {
+            format!("{branch} was never pushed: no {short} here")
+        });
+    }
     let count = |range: String| git(root, &["rev-list", "--count", &range]).and_then(|c| c.trim().parse::<u32>().ok());
     let n = count(format!("{tracking}..{local}")).unwrap_or(0);
     if n == 0 {
@@ -1017,6 +1005,96 @@ pub fn git_push(root: &str, branch: &str) -> Result<String, String> {
     }
     let commits = if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
     Ok(format!("Pushed {commits} to {short}"))
+}
+
+/// Where local branch `branch` pushes to and pulls from, as the overview's `Branch.remoteRef` has it.
+struct RemoteSide {
+    remote: String,
+    /// The branch's ref on the remote (`refs/heads/x`).
+    dst: String,
+    /// Its remote-tracking ref here (`refs/remotes/origin/x`); may not exist.
+    tracking: String,
+    /// It's the configured upstream; else the GitHub remote's branch of the same name.
+    upstream: bool,
+}
+
+/// The upstream of `branch` (`branch.<b>.remote` + `.merge`, a remote other than "."), else the GitHub remote's
+/// branch of the same name; `None` when there's neither. Doesn't check that the remote-tracking ref exists.
+fn remote_side(root: &str, branch: &str) -> Option<RemoteSide> {
+    let local = format!("refs/heads/{branch}");
+    // The upstream's remote-tracking ref (also when it's gone); empty without one.
+    let upstream = git(root, &["for-each-ref", "--format=%(upstream)", &local]).unwrap_or_default().trim().to_string();
+    let cfg = |k: &str| git(root, &["config", &format!("branch.{branch}.{k}")]).map(|s| s.trim().to_string());
+    match (upstream.is_empty(), cfg("remote"), cfg("merge")) {
+        (false, Some(remote), Some(dst)) if remote != "." => Some(RemoteSide { remote, dst, tracking: upstream, upstream: true }),
+        _ => {
+            let remote = git(root, &["remote", "-v"]).as_deref().and_then(github_remote)?;
+            let tracking = format!("refs/remotes/{remote}/{branch}");
+            Some(RemoteSide { remote, dst: local, tracking, upstream: false })
+        }
+    }
+}
+
+// ── Pull ──
+
+/// Brings local branch `branch` up to date with its remote side (as `git_push` finds it): fetches that remote
+/// (`--prune`, every branch, like `git_fetch`), then fast-forwards the branch. Never merges or rebases: a branch with
+/// commits its remote side doesn't have is refused. Checked out in a worktree or the main checkout: `git merge
+/// --ff-only` there, so its files follow, and git refuses when uncommitted changes would be overwritten. Elsewhere
+/// only the ref moves, through `git fetch . <tracking>:<branch>`, which also refuses a branch that a worktree is
+/// rebasing or bisecting. `root` is the repo's main checkout. No prompts, 60 s timeouts.
+/// "Pulled 3 commits into x", or why not.
+pub fn git_pull(root: &str, branch: &str) -> Result<String, String> {
+    ensure_main_checkout(root)?;
+    let local = format!("refs/heads/{branch}");
+    let exists = |r: &str| git(root, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]).is_some();
+    if branch.is_empty() || !exists(&local) {
+        return Err(format!("No local branch {branch}"));
+    }
+    let RemoteSide { remote, tracking, upstream, .. } = remote_side(root, branch).ok_or("No remote to pull from")?;
+    let o = net_git(root, &["fetch", "--prune", "--quiet", "--no-recurse-submodules", "--", remote.as_str()])?;
+    if !o.status.is_some_and(|s| s.success()) {
+        return Err(git_error(&o.err, "git fetch failed"));
+    }
+    let short = tracking.strip_prefix("refs/remotes/").unwrap_or(&tracking).to_string();
+    if !exists(&tracking) {
+        return Err(if upstream {
+            format!("{short} is gone (deleted on the remote?)")
+        } else {
+            format!("Nothing to pull: {branch} has no {short}")
+        });
+    }
+    let count = |range: String| git(root, &["rev-list", "--count", &range]).and_then(|c| c.trim().parse::<u32>().ok());
+    let n = count(format!("{local}..{tracking}")).unwrap_or(0);
+    if n == 0 {
+        return Ok(format!("Already up to date: {branch} has every commit of {short}"));
+    }
+    let own = count(format!("{tracking}..{local}")).unwrap_or(0);
+    if own > 0 {
+        return Err(format!(
+            "{branch} has diverged from {short} ({own} of its own, {n} new there): Pull only fast-forwards, so rebase or merge it yourself"
+        ));
+    }
+    let checkouts = git(root, &["worktree", "list", "--porcelain"]).map(|w| parse_worktrees(&w)).unwrap_or_default();
+    let checkout = checkouts.iter().find(|w| !w.bare && w.branch.as_deref() == Some(branch));
+    let refspec = format!("{tracking}:{local}");
+    let (dir, cmd): (&str, &[&str]) = match checkout {
+        Some(w) => (&w.path, &["merge", "--ff-only", "--quiet", &tracking]),
+        None => (root, &["fetch", "--quiet", "--no-write-fetch-head", "--no-auto-maintenance", ".", &refspec]),
+    };
+    let o = exec(GIT, &[&["-C", dir][..], cmd].concat(), NET_TIMEOUT, |_| false).map_err(|e| format!("git didn't start: {e}"))?;
+    if o.status.is_none() {
+        return Err(format!("git {} timed out after {} s", cmd[0], NET_TIMEOUT.as_secs()));
+    }
+    if !o.status.is_some_and(|s| s.success()) {
+        if o.err.contains("would be overwritten") {
+            let folder = Path::new(dir).file_name().map_or(dir.into(), |f| f.to_string_lossy());
+            return Err(format!("Uncommitted changes in {folder} touch files the pull changes: commit or stash them first"));
+        }
+        return Err(git_error(&o.err, &format!("git {} failed", cmd[0])));
+    }
+    let commits = if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
+    Ok(format!("Pulled {commits} into {branch}"))
 }
 
 /// `git push --porcelain`'s reason for a rejected ref (`!\t<src>:<dst>\t[rejected] (fetch first)`) as a sentence;
@@ -2849,6 +2927,77 @@ mod tests {
         assert_eq!(stale, Err("origin/main has moved on since the last fetch: fetch, then pull or rebase".into()));
         assert_eq!(behind, Err("origin/main has a commit that main doesn't: pull or rebase first".into()));
         assert!(git_push(dir.join("missing").to_str().unwrap(), "main").is_err());
+    }
+
+    #[test]
+    fn pull_fetches_and_fast_forwards_only() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("navarch-pull-test-{}-{nanos}", std::process::id()));
+        let (origin, main, other, wt) = (dir.join("origin.git"), dir.join("main"), dir.join("other"), dir.join("wt"));
+        for d in [&origin, &main] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let root = main.to_str().unwrap();
+        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        sh(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("f.txt"), "one\n").unwrap();
+        sh(&main, &["add", "f.txt"]);
+        sh(&main, &["commit", "-q", "-m", "one"]);
+        sh(&main, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        for b in ["feat", "idle", "div", "never"] {
+            sh(&main, &["branch", b]);
+        }
+        sh(&main, &["push", "-q", "-u", "origin", "main", "feat", "idle", "div"]);
+        // feat is checked out in a linked worktree; div gets a commit of its own.
+        sh(&main, &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"]);
+        sh(&main, &["checkout", "-q", "div"]);
+        sh(&main, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        sh(&main, &["checkout", "-q", "main"]);
+        // Someone else changes f.txt on every pushed branch. Nothing here is fetched: Pull does that.
+        sh(&dir, &["clone", "-q", origin.to_str().unwrap(), "other"]);
+        for b in ["main", "feat", "idle", "div"] {
+            sh(&other, &["checkout", "-q", b]);
+            std::fs::write(other.join("f.txt"), format!("{b}\n")).unwrap();
+            sh(&other, &["commit", "-q", "-am", b]);
+        }
+        sh(&other, &["push", "-q", "origin", "main", "feat", "idle", "div"]);
+
+        let pulled_main = git_pull(root, "main");
+        let main_file = std::fs::read_to_string(main.join("f.txt")).unwrap();
+        std::fs::write(wt.join("f.txt"), "uncommitted\n").unwrap();
+        let dirty = git_pull(root, "feat");
+        let kept = std::fs::read_to_string(wt.join("f.txt")).unwrap();
+        sh(&wt, &["checkout", "--", "f.txt"]);
+        let pulled_feat = git_pull(root, "feat");
+        let wt_file = std::fs::read_to_string(wt.join("f.txt")).unwrap();
+        let pulled_idle = git_pull(root, "idle");
+        let again = git_pull(root, "idle");
+        let tip = |r: &str| git(root, &["rev-parse", r]);
+        let (idle_tip, idle_remote, div_tip) = (tip("idle"), tip("origin/idle"), tip("div"));
+        let diverged = git_pull(root, "div");
+        let div_after = tip("div");
+        let never = git_pull(root, "never");
+        let missing = git_pull(root, "nope");
+        let from_worktree = git_pull(wt.to_str().unwrap(), "feat");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(pulled_main, Ok("Pulled 1 commit into main".into()));
+        assert_eq!(main_file, "main\n", "the checkout's files follow");
+        assert_eq!(dirty, Err("Uncommitted changes in wt touch files the pull changes: commit or stash them first".into()));
+        assert_eq!(kept, "uncommitted\n", "a refused pull leaves the changes alone");
+        assert_eq!(pulled_feat, Ok("Pulled 1 commit into feat".into()));
+        assert_eq!(wt_file, "feat\n");
+        assert_eq!(pulled_idle, Ok("Pulled 1 commit into idle".into()));
+        assert_eq!(idle_tip, idle_remote, "a branch not checked out: only the ref moves");
+        assert_eq!(again, Ok("Already up to date: idle has every commit of origin/idle".into()));
+        assert_eq!(
+            diverged,
+            Err("div has diverged from origin/div (1 of its own, 1 new there): Pull only fast-forwards, so rebase or merge it yourself".into())
+        );
+        assert_eq!(div_after, div_tip, "a diverged branch stays put");
+        assert_eq!(never, Err("Nothing to pull: never has no origin/never".into()));
+        assert_eq!(missing, Err("No local branch nope".into()));
+        assert_eq!(from_worktree, Err("Not the main checkout of a repo".into()));
     }
 
     #[test]

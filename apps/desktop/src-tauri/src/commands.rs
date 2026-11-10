@@ -432,6 +432,14 @@ pub async fn git_push(root: String, branch: String) -> Res<String> {
     tauri::async_runtime::spawn_blocking(move || crate::repo::git_push(&root, &branch)).await.map_err(db::err)?
 }
 
+/// Fetches the remote of local branch `branch` (repo whose main checkout is `root`), then fast-forwards the branch to
+/// its remote side, files included where it's checked out; never merges or rebases. "Pulled 3 commits into x", or
+/// why not. No prompts, 60 s timeouts.
+#[tauri::command]
+pub async fn git_pull(root: String, branch: String) -> Res<String> {
+    tauri::async_runtime::spawn_blocking(move || crate::repo::git_pull(&root, &branch)).await.map_err(db::err)?
+}
+
 /// Opens a GitHub page (a pull request, an issue) in the browser.
 #[tauri::command]
 pub async fn open_url(url: String) -> Res<()> {

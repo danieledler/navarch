@@ -3,7 +3,7 @@
 // row shows a hover card with the details.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowDown, ArrowUp, BadgeCheck, Check, ChevronDown, ChevronRight, CircleDot, Cloud, CloudDownload, CloudUpload, Copy, Eye, ExternalLink, FileDiff, FilePen, FolderGit2, FolderOpen,
+  ArrowDown, ArrowDownToLine, ArrowUp, BadgeCheck, Check, ChevronDown, ChevronRight, CircleDot, Cloud, CloudDownload, CloudUpload, Copy, Eye, ExternalLink, FileDiff, FilePen, FolderGit2, FolderOpen,
   GitBranch, GitCompare, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Laptop, Lock, MessageSquare, Minus, RefreshCw, SquareTerminal,
   TriangleAlert, X, Zap,
 } from "lucide-react";
@@ -850,7 +850,7 @@ function UpstreamMarks({ lw }: { lw: LinkedWorktree }) {
         </span>
       )}
       {down > 0 && (
-        <span className="rr-ab" title={`${plural(down, "commit")} on ${wt.upstream} not here, as of the last fetch`}>
+        <span className="rr-ab" title={`${plural(down, "commit")} on ${wt.upstream} not here, as of the last fetch; Pull brings them in`}>
           <span><ArrowDown size={10} />{down}</span> <span className="rr-ab-label">behind origin</span>
         </span>
       )}
@@ -913,6 +913,35 @@ function PushButton({ root, b }: { root: string; b: Branch }) {
   );
 }
 
+/** Pull button for a branch: fetches its remote, then fast-forwards the branch to its remote side (its files too
+ *  where it's checked out). Shows when the remote side has commits the branch doesn't, fetched or only seen on
+ *  GitHub; disabled when the branch has diverged (commits of its own too): Pull never merges or rebases. */
+function PullButton({ root, b }: { root: string; b: Branch }) {
+  const pulling = useStore((s) => !!s.pulling[pushKey(root, b.name)]);
+  const busy = useStore((s) => !!s.fetching[root] || !!s.pushing[pushKey(root, b.name)]);
+  const pullBranch = useStore((s) => s.pullBranch);
+  const down = b.unpulled ?? 0;
+  if (!b.local || !b.remoteRef || b.upstreamGone || deletedOnGitHub(b) || (down === 0 && !newerOnGitHub(b))) return null;
+  const own = b.unpushed ?? 0;
+  const blocked =
+    down > 0 && own > 0
+      ? `${b.name} has diverged from ${b.remoteRef} (${own} of its own, ${down} new there): Pull only fast-forwards, so rebase or merge it in a session`
+      : null;
+  const what = down > 0 ? plural(down, "commit") : "GitHub’s new commits";
+  const files = b.checkedOut ? `, files included, in ${baseName(b.checkedOut)}` : "";
+  return (
+    <button
+      type="button"
+      className={`btn btn-small btn-ghost ${pulling ? "spin" : ""}`}
+      title={blocked ?? `Pull ${what} from ${b.remoteRef}: fetches, then fast-forwards ${b.name}${files}. Never merges or rebases.`}
+      disabled={pulling || busy || !!blocked}
+      onClick={() => void pullBranch(root, b.name)}
+    >
+      <ArrowDownToLine size={12} /> {pulling ? "Pulling…" : "Pull"}
+    </button>
+  );
+}
+
 /** "↓N on GitHub": commits on GitHub that this clone's remote-tracking branch doesn't have (not fetched yet). */
 function GitHubNewsMark({ b, remote }: { b: Branch; remote: string | null }) {
   const ref = b.remoteRef ?? `${remote ?? "origin"}/${b.name}`;
@@ -920,7 +949,7 @@ function GitHubNewsMark({ b, remote }: { b: Branch; remote: string | null }) {
   return (
     <span
       className="rr-ab c-amber"
-      title={`Not fetched yet: GitHub has ${n != null ? plural(n, "commit") : "commits"} that this clone’s ${ref} doesn’t; Fetch brings them in, then pull/merge yourself`}
+      title={`Not fetched yet: GitHub has ${n != null ? plural(n, "commit") : "commits"} that this clone’s ${ref} doesn’t: Fetch brings them into ${ref}, Pull into the branch too`}
     >
       <span><ArrowDown size={10} />{n ?? ""}</span> <span className="rr-ab-label">on GitHub</span>
     </span>
@@ -1016,7 +1045,7 @@ function WorktreeRow({ lw, multi, hc }: { lw: LinkedWorktree; multi: boolean; hc
               {wt.merged && <span className="tag tag-merged">merged</span>}
               {!wt.upstream && wt.ahead > 0 && <span className="tag tag-amber" title="This branch was never pushed">not pushed</span>}
               {(wt.behindUpstream ?? 0) > 0 && (
-                <span className="rr-ab" title={`${plural(wt.behindUpstream!, "commit")} on ${wt.upstream} not here, as of the last fetch`}>
+                <span className="rr-ab" title={`${plural(wt.behindUpstream!, "commit")} on ${wt.upstream} not here, as of the last fetch; Pull brings them in`}>
                   <span><ArrowDown size={10} />{wt.behindUpstream}</span> <span className="rr-ab-label">behind origin</span>
                 </span>
               )}
@@ -1612,6 +1641,7 @@ function WorktreeCard({ lw, multi }: { lw: LinkedWorktree; multi: boolean }) {
           </button>
         )}
         {isMain && <FetchButton root={lw.root} />}
+        {ob && <PullButton root={lw.root} b={ob} />}
         <button type="button" className="btn btn-small btn-ghost" onClick={() => copy(wt.path, "path")}>
           <Copy size={12} /> Path
         </button>
@@ -1775,6 +1805,7 @@ function BranchCard({ lb, ctx }: { lb: LinkedBranch; ctx: BrCtx }) {
           <Copy size={12} /> Copy name
         </button>
         {ctx.root && b.onGitHub !== null && <FetchButton root={ctx.root} />}
+        {ctx.root && <PullButton root={ctx.root} b={b} />}
         {ctx.root && <PushButton root={ctx.root} b={b} />}
         {gh && slug && (
           <button type="button" className="btn btn-small btn-ghost" onClick={() => act(api.openUrl(treeUrl(slug, gh)))}>
