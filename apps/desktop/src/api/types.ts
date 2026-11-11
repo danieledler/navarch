@@ -77,6 +77,8 @@ export interface Session {
   createdAt: number;
   lastActivityAt: number;
   archived: boolean;
+  /** Archived only: when its metadata file last changed, i.e. when you archived it (or looked at it since). */
+  archivedAt?: number;
   status: SessionStatus;
   running: boolean;
   procs: number; // processes in the session's tree, plus jobs it left running detached

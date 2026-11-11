@@ -395,6 +395,7 @@ kbd {
   padding: 0 6px; border-radius: 9px;
 }
 .loose-list { margin-top: 4px; }
+.loose-more { margin: 4px 0 0 30px; }
 
 .empty-main { max-width: 440px; margin: 60px auto; text-align: center; display: flex; flex-direction: column; gap: 10px; align-items: center; }
 .empty-main h3 { margin: 0; font-size: 16px; }

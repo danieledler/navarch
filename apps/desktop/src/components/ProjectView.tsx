@@ -7,6 +7,9 @@ import { SessionRow } from "./SessionRow";
 import { TaskTree, visibleRows } from "./TaskTree";
 import { useTaskActions } from "./taskActions";
 
+/** Archived sessions a project lists before "Show all". */
+const RECENT_ARCHIVED = 5;
+
 export function ProjectView({ projectId }: { projectId: Id }) {
   const m = useModel();
   const p = m.project.get(projectId)!;
@@ -26,13 +29,20 @@ export function ProjectView({ projectId }: { projectId: Id }) {
   };
   const actions = useTaskActions();
   const [showLoose, setShowLoose] = useState(true);
+  const [showArchived, setShowArchived] = useState(false);
+  const [allArchived, setAllArchived] = useState(false);
 
   const rows = visibleRows(m, projectId, collapsed, hideDone);
   const tasks = m.tasks.filter((t) => t.projectId === projectId);
   const total = m.projectTotal(projectId);
   const week = m.projectTotal(projectId, m.weekStart);
-  const sessions = (m.sessionsOfProject.get(projectId) ?? []).filter((s) => !s.archived);
+  const all = m.sessionsOfProject.get(projectId) ?? [];
+  const sessions = all.filter((s) => !s.archived);
   const loose = sessions.filter((s) => s.taskId == null);
+  // Newest archived first, so one you archived a moment ago is at the top.
+  const archived = all
+    .filter((s) => s.archived)
+    .sort((a, b) => (b.archivedAt ?? b.lastActivityAt) - (a.archivedAt ?? a.lastActivityAt));
   const doneCount = tasks.filter((t) => t.status === "done").length;
 
   // Keyboard control of the selected task when no field has focus.
@@ -124,6 +134,28 @@ export function ProjectView({ projectId }: { projectId: Id }) {
                 {loose.map((s) => (
                   <SessionRow key={s.id} s={s} assignProject={projectId} />
                 ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {archived.length > 0 && (
+          <div className="loose">
+            <button type="button" className="section-toggle" onClick={(e) => { e.stopPropagation(); setShowArchived(!showArchived); }}>
+              <ChevronRight size={14} className={showArchived ? "rot" : ""} />
+              Archived sessions <span className="count">{archived.length}</span>
+              <span className="muted small">— last archived first; open one in Claude and unarchive it to continue</span>
+            </button>
+            {showArchived && (
+              <div className="loose-list" onClick={(e) => e.stopPropagation()}>
+                {(allArchived ? archived : archived.slice(0, RECENT_ARCHIVED)).map((s) => (
+                  <SessionRow key={s.id} s={s} />
+                ))}
+                {archived.length > RECENT_ARCHIVED && (
+                  <button type="button" className="link small loose-more" onClick={() => setAllArchived(!allArchived)}>
+                    {allArchived ? `Show only the last ${RECENT_ARCHIVED}` : `Show all ${archived.length}`}
+                  </button>
+                )}
               </div>
             )}
           </div>

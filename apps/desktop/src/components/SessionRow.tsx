@@ -34,18 +34,27 @@ export function SessionRow({ s, assignProject, showContext, compact }: { s: Sess
   const project = pid != null ? m.project.get(pid) : undefined;
   const task = s.taskId != null ? m.task.get(s.taskId) : undefined;
   const link = (taskId: Id | null) => actions.linkSession(s, taskId);
+  // Claude's links reach an archived session only by its remote-control id (see session_link in commands.rs).
+  const unreachable = s.archived && !s.remoteId;
+  const open = () => !unreachable && run(api.openSession(s.id));
 
   useEffect(() => {
     if (flashing) ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }, [flashing]);
 
   return (
-    <div ref={ref} className={`session-row status-${s.status} ${s.archived ? "is-archived" : ""} ${flashing ? "is-flash" : ""}`} onDoubleClick={() => run(api.openSession(s.id))}>
+    <div ref={ref} className={`session-row status-${s.status} ${s.archived ? "is-archived" : ""} ${flashing ? "is-flash" : ""}`} onDoubleClick={open}>
       <StatusDot status={s.status} />
       <div className="sr-main">
         <div className="sr-line">
           <span className="sr-name">{s.title || "Untitled session"}</span>
-          {s.archived ? <span className="sr-status">Archived</span> : <span className={`sr-status sr-status-${s.status}`}>{STATUS_LABEL[s.status]}</span>}
+          {s.archived ? (
+            <span className="sr-status" title={s.archivedAt ? `Archived ${new Date(s.archivedAt).toLocaleString()}` : undefined}>
+              Archived{s.archivedAt ? ` ${relTime(s.archivedAt)}` : ""}
+            </span>
+          ) : (
+            <span className={`sr-status sr-status-${s.status}`}>{STATUS_LABEL[s.status]}</span>
+          )}
           {s.tempFolder && (
             <span
               className="sr-temp"
@@ -106,7 +115,19 @@ export function SessionRow({ s, assignProject, showContext, compact }: { s: Sess
             ))}
           </select>
         )}
-        <button type="button" className="btn btn-small sr-open" title="Open in Claude" onClick={() => run(api.openSession(s.id))}>
+        <button
+          type="button"
+          className="btn btn-small sr-open"
+          disabled={unreachable}
+          title={
+            unreachable
+              ? "Claude opens an archived session from a link only by its remote-control id, and this one never had one. Find it among Claude's archived sessions."
+              : s.archived
+                ? "Open in Claude, where you can unarchive it to continue"
+                : "Open in Claude"
+          }
+          onClick={open}
+        >
           <ExternalLink size={13} /> Open
         </button>
         {s.taskId != null && assignProject == null && (

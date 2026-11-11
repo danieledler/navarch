@@ -210,7 +210,26 @@ pub async fn open_session(state: S<'_>, session_id: String) -> Res<()> {
     if let Ok(mut o) = state.opened.lock() {
         o.insert(session_id.clone(), db::now_ms());
     }
-    run_open(&[&format!("claude://code/continue?session={}", urlenc(&session_id))])
+    let link = {
+        let list = state.sessions.lock().map_err(db::err)?;
+        session_link(&session_id, list.iter().find(|s| s.id == session_id))?
+    };
+    run_open(&[&link])
+}
+
+pub const ARCHIVED_NO_LINK: &str = "Claude opens an archived session from a link only by its remote-control id, \
+    and this one never had one. Find it among Claude's archived sessions.";
+
+/// The link that opens a session in Claude. `continue` finds only sessions that aren't archived and opens a
+/// new session otherwise; `code/<remote-control id>` (undocumented) looks archived ones up too.
+fn session_link(id: &str, s: Option<&Session>) -> Res<String> {
+    match s {
+        Some(s) if s.archived => match &s.remote_id {
+            Some(r) => Ok(format!("claude://code/{}", urlenc(r))),
+            None => Err(ARCHIVED_NO_LINK.into()),
+        },
+        _ => Ok(format!("claude://code/continue?session={}", urlenc(id))),
+    }
 }
 
 #[tauri::command]
@@ -452,6 +471,19 @@ pub async fn open_url(url: String) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archived_sessions_open_by_remote_id() {
+        use crate::scanner::Session;
+        let link = |s: Option<&Session>| super::session_link("local_a", s);
+        assert_eq!(link(None).unwrap(), "claude://code/continue?session=local_a");
+        let live = Session { id: "local_a".into(), remote_id: Some("session_01x".into()), ..Default::default() };
+        assert_eq!(link(Some(&live)).unwrap(), "claude://code/continue?session=local_a");
+        let archived = Session { archived: true, ..live.clone() };
+        assert_eq!(link(Some(&archived)).unwrap(), "claude://code/session_01x");
+        let never_remote = Session { remote_id: None, ..archived };
+        assert_eq!(link(Some(&never_remote)).unwrap_err(), super::ARCHIVED_NO_LINK);
+    }
+
     #[test]
     fn urlenc_works() {
         assert_eq!(super::urlenc("/a b/ä?&=#"), "%2Fa%20b%2F%C3%A4%3F%26%3D%23");

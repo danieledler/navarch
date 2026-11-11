@@ -32,7 +32,7 @@ pub struct SessionDay {
     pub tokens: i64,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub id: String,
@@ -43,6 +43,10 @@ pub struct Session {
     pub created_at: i64,
     pub last_activity_at: i64,
     pub archived: bool,
+    /// For an archived session: when its metadata file last changed, which is when you archived it unless
+    /// Claude wrote to it since (you looked at it again). Claude keeps no archive time of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
     pub status: String,
     pub running: bool,
     pub procs: u32,
@@ -448,6 +452,10 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+fn epoch_ms(t: SystemTime) -> Option<i64> {
+    t.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_millis() as i64)
+}
+
 // ---------------- scanner ----------------
 
 pub struct Scanner {
@@ -766,7 +774,7 @@ impl Scanner {
         // The session Claude shows: the one you last switched to there or opened from Navarch.
         let selected = self.metas.values().filter_map(|(_, m)| m.as_ref()).max_by_key(|m| picked(m)).map(|m| &m.session_id);
         let mut out: Vec<Session> = Vec::new();
-        for (_, m) in self.metas.values() {
+        for (mt, m) in self.metas.values() {
             let Some(m) = m else { continue };
             let cli = m.cli_id.clone().unwrap_or_default();
             let main = self.file_state(&cli).unwrap_or(&empty);
@@ -809,6 +817,7 @@ impl Scanner {
                 created_at: m.created_at,
                 last_activity_at: m.last_activity_at,
                 archived: m.archived,
+                archived_at: if m.archived { epoch_ms(*mt) } else { None },
                 status: status.to_string(),
                 running,
                 procs: pi.procs,

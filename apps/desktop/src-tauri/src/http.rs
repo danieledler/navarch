@@ -601,6 +601,7 @@ mod tests {
             created_at: 0,
             last_activity_at: 0,
             archived,
+            archived_at: None,
             status: "idle".into(),
             running: false,
             procs: 0,
