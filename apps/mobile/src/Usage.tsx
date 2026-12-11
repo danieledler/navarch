@@ -7,7 +7,7 @@ import { api } from "./api";
 import { useStore } from "./store";
 import { ago, useNow } from "./time";
 
-/** Claude plan limits as the Mac last saw them: the 5-hour and 7-day windows, their pace, and Navarch's limit alerts. Read-only. */
+/** Claude plan limits as the Mac last saw them: the 5-hour and 7-day windows (and a model's own weekly one, such as Fable's), their pace, and Navarch's limit alerts. Read-only. */
 export function Usage() {
   const usage = useStore((s) => s.usage);
   const offline = useStore((s) => s.offline);
@@ -51,6 +51,9 @@ export function Usage() {
           <div className="group">
             <WindowRow title="5-hour window" name="5-hour window" w={usage.fiveHour} pace={paces.fiveHour} now={now} />
             <WindowRow title="Weekly" name="week" w={usage.sevenDay} pace={paces.sevenDay} now={now} weekly />
+            {paces.modelWeekly.map(({ window: w, pace }) => (
+              <WindowRow key={w.model} title={`${w.model} weekly`} name="week" w={w} pace={pace} now={now} weekly />
+            ))}
           </div>
           {/* Stale numbers say so in amber, with why: they still look like today's otherwise. */}
           <div className={`foot ${usage.error ? "is-stale" : "muted"}`}>
