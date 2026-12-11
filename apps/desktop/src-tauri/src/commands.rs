@@ -194,14 +194,22 @@ fn run_open(args: &[&str]) -> Res<()> {
 #[tauri::command]
 pub async fn open_new_session(state: S<'_>, folder: String, prompt: String, task_id: Option<i64>) -> Res<()> {
     with_db!(state, |c| db::add_pending_spawn(c, task_id, &folder))?;
-    // No folder= in the link: the Claude app asks for trust and then starts the session in a scratch
-    // folder anyway. Without it you pick the folder in Claude's composer, which works.
-    let url = if prompt.is_empty() {
-        "claude://code/new".to_string()
+    run_open(&[&new_session_link(&folder, &prompt)])
+}
+
+/// The documented link for a new Code-tab session: `folder` becomes its working directory once you confirm
+/// it in Claude (it asks every time, even for a trusted folder), `q` fills the composer. Empty ones are left out.
+fn new_session_link(folder: &str, prompt: &str) -> String {
+    let query: Vec<String> = [("folder", folder), ("q", prompt)]
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("{k}={}", urlenc(v)))
+        .collect();
+    if query.is_empty() {
+        "claude://code/new".into()
     } else {
-        format!("claude://code/new?q={}", urlenc(&prompt))
-    };
-    run_open(&[&url])
+        format!("claude://code/new?{}", query.join("&"))
+    }
 }
 
 #[tauri::command]
@@ -471,6 +479,15 @@ pub async fn open_url(url: String) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_session_link_carries_folder_and_prompt() {
+        use super::new_session_link as link;
+        assert_eq!(link("", ""), "claude://code/new");
+        assert_eq!(link("/Users/me/my repo", ""), "claude://code/new?folder=%2FUsers%2Fme%2Fmy%20repo");
+        assert_eq!(link("", "Fix it&go"), "claude://code/new?q=Fix%20it%26go");
+        assert_eq!(link("/r", "hi"), "claude://code/new?folder=%2Fr&q=hi");
+    }
+
     #[test]
     fn archived_sessions_open_by_remote_id() {
         use crate::scanner::Session;

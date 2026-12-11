@@ -25,7 +25,7 @@ export function ProjectView({ projectId }: { projectId: Id }) {
   const toast = useStore((s) => s.toast);
   const newSession = async () => {
     if (!(await run(api.openNewSession(p.path, "").then(() => true)))) return;
-    toast(`Claude opened a new session. Pick the folder ${baseName(p.path)} in Claude, then send your first message.`);
+    toast(`Claude opened a new session. Confirm the folder ${baseName(p.path)} in Claude, then send your first message.`);
   };
   const actions = useTaskActions();
   const [showLoose, setShowLoose] = useState(true);

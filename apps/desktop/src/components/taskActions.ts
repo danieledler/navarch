@@ -56,7 +56,7 @@ export function useTaskActions() {
     startSession: async (t: Task) => {
       const p = m.project.get(t.projectId)!;
       if (!(await run(api.openNewSession(p.path, sessionPrompt(m, t), t.id).then(() => true)))) return;
-      toast(`Claude opened with the task as context. Pick the folder ${baseName(p.path)} in Claude, then send it; the session links to this task.`);
+      toast(`Claude opened with the task as context. Confirm the folder ${baseName(p.path)} in Claude, then send it; the session links to this task.`);
     },
     togglePeriod: async (t: Task) => {
       if (!m.period) {
