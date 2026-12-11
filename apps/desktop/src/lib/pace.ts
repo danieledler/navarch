@@ -31,6 +31,7 @@ export function usagePaces(u: Usage | null, now = Date.now()) {
   return {
     fiveHour: u?.fiveHour ? paceOf(u.fiveHour, FIVE_HOURS, now) : null,
     sevenDay: u?.sevenDay ? paceOf(u.sevenDay, SEVEN_DAYS, now) : null,
+    modelWeekly: (u?.modelWeekly ?? []).map((w) => ({ window: w, pace: paceOf(w, SEVEN_DAYS, now) })),
   };
 }
 

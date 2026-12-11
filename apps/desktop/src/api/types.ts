@@ -130,9 +130,15 @@ export interface UsageWindow {
   resetsAt: string | null; // ISO timestamp
 }
 
+/** A weekly limit of one model's own, beside the weekly limit for all models (Fable has one). */
+export interface ModelWindow extends UsageWindow {
+  model: string; // as Claude names it: "Fable"
+}
+
 export interface Usage {
   fiveHour: UsageWindow | null;
   sevenDay: UsageWindow | null;
+  modelWeekly: ModelWindow[];
   error: string | null;
   fetchedAt: number;
   /** Claude Code is signed out, or its sign-in expired and couldn't be renewed: only a new sign-in helps. */

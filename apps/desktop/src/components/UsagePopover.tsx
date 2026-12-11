@@ -58,9 +58,15 @@ export function UsagePopover({ anchor, onClose }: { anchor: React.RefObject<HTML
           <div className="up-rings">
             <Ring label="5h" pace={paces.fiveHour} window={usage?.fiveHour ?? null} />
             <Ring label="Weekly" pace={paces.sevenDay} window={usage?.sevenDay ?? null} />
+            {paces.modelWeekly.map(({ window: w, pace }) => (
+              <Ring key={w.model} label={w.model} pace={pace} window={w} />
+            ))}
           </div>
           <PaceBar label="Session pacing" pace={paces.fiveHour} window="5-hour window" />
           <PaceBar label="Weekly pacing" pace={paces.sevenDay} window="week" />
+          {paces.modelWeekly.map(({ window: w, pace }) => (
+            <PaceBar key={w.model} label={`${w.model} weekly pacing`} pace={pace} window="week" />
+          ))}
         </div>
       )}
       <LimitAlertsRow />

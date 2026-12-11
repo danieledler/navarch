@@ -301,11 +301,12 @@ export function mockApi(): Api {
       // ?usage=endsoon a sign-in that runs out tomorrow (until Sign in).
       const mode = new URLSearchParams(location.search).get("usage");
       const at = (ms: number) => new Date(Date.now() + ms).toISOString();
-      if (mode === "error") return { fiveHour: null, sevenDay: null, error: "Usage request failed (network)", fetchedAt: Date.now(), needsSignIn: false, signInEndsAt: null };
+      if (mode === "error") return { fiveHour: null, sevenDay: null, modelWeekly: [], error: "Usage request failed (network)", fetchedAt: Date.now(), needsSignIn: false, signInEndsAt: null };
       if (mode === "signedout" && !mockSignedIn)
         return {
           fiveHour: { percent: 37, resetsAt: at(-200 * 6e4) },
           sevenDay: { percent: 52, resetsAt: at(60 * 36e5) },
+          modelWeekly: [{ model: "Fable", percent: 70, resetsAt: at(60 * 36e5) }],
           error: "Claude Code is signed out, so Navarch can't read plan usage or warn sessions near a limit. Sign in again to fix it.",
           fetchedAt: Date.now() - 13 * 36e5,
           needsSignIn: true,
@@ -315,6 +316,7 @@ export function mockApi(): Api {
         return {
           fiveHour: { percent: 37, resetsAt: at(200 * 6e4) },
           sevenDay: { percent: 52, resetsAt: at(60 * 36e5) },
+          modelWeekly: [{ model: "Fable", percent: 70, resetsAt: at(60 * 36e5) }],
           error: `Usage requests rate-limited (HTTP 429); next try at ${new Date(Date.now() + 9 * 6e4).toTimeString().slice(0, 5)}`,
           fetchedAt: Date.now() - 12 * 6e4,
           needsSignIn: false,
@@ -322,10 +324,11 @@ export function mockApi(): Api {
         };
       const hot = mode === "hot";
       if (mode === "zero")
-        return { fiveHour: { percent: 0, resetsAt: at(299 * 6e4) }, sevenDay: { percent: 0.4, resetsAt: at(167 * 36e5) }, error: null, fetchedAt: Date.now(), needsSignIn: false, signInEndsAt: null };
+        return { fiveHour: { percent: 0, resetsAt: at(299 * 6e4) }, sevenDay: { percent: 0.4, resetsAt: at(167 * 36e5) }, modelWeekly: [{ model: "Fable", percent: 0, resetsAt: at(167 * 36e5) }], error: null, fetchedAt: Date.now(), needsSignIn: false, signInEndsAt: null };
       return {
         fiveHour: { percent: hot ? 78 : 2, resetsAt: at((hot ? 180 : 250) * 6e4) },
         sevenDay: { percent: hot ? 64 : 41, resetsAt: at((hot ? 72 : 45) * 36e5) },
+        modelWeekly: [{ model: "Fable", percent: hot ? 93 : 58, resetsAt: at((hot ? 72 : 45) * 36e5) }],
         error: null,
         fetchedAt: Date.now() - 2 * 6e4,
         needsSignIn: false,

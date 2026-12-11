@@ -57,12 +57,24 @@ pub struct UsageWindow {
     pub resets_at: Option<String>,
 }
 
+/// A weekly limit of one model's own, beside the weekly limit for all models (Fable has one).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelWindow {
+    /// The model as Claude names it: "Fable".
+    pub model: String,
+    #[serde(flatten)]
+    pub window: UsageWindow,
+}
+
 /// With `error` set, the windows (if any) are the last good numbers, from `fetched_at`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub five_hour: Option<UsageWindow>,
     pub seven_day: Option<UsageWindow>,
+    #[serde(default)]
+    pub model_weekly: Vec<ModelWindow>,
     pub error: Option<String>,
     pub fetched_at: i64,
     /// Claude Code is signed out, or its sign-in expired and couldn't be renewed: only a new sign-in helps.
@@ -105,8 +117,8 @@ pub enum Notice {
 }
 
 enum Outcome {
-    /// The two windows, and when the sign-in runs out.
-    Usage(Option<UsageWindow>, Option<UsageWindow>, Option<i64>),
+    /// The 5-hour and weekly windows, the models' own weekly windows, and when the sign-in runs out.
+    Usage(Option<UsageWindow>, Option<UsageWindow>, Vec<ModelWindow>, Option<i64>),
     RateLimited(Option<i64>),
     /// The token has expired (or was refused): time to renew it.
     Expired,
@@ -169,8 +181,8 @@ fn record(prev: Shared, outcome: Outcome, now: i64) -> Shared {
         }
     };
     match outcome {
-        Outcome::Usage(five_hour, seven_day, sign_in_ends_at) => Shared {
-            usage: Usage { five_hour, seven_day, error: None, fetched_at: now, needs_sign_in: false, sign_in_ends_at },
+        Outcome::Usage(five_hour, seven_day, model_weekly, sign_in_ends_at) => Shared {
+            usage: Usage { five_hour, seven_day, model_weekly, error: None, fetched_at: now, needs_sign_in: false, sign_in_ends_at },
             asked_at: now,
             retry_at: 0,
             rate_limited: 0,
@@ -348,6 +360,27 @@ fn window(v: &serde_json::Value, key: &str) -> Option<UsageWindow> {
     })
 }
 
+/// The weekly limits scoped to one model, from the response's `limits` list: `{"kind": "weekly_scoped",
+/// "percent": 72, "resets_at": …, "scope": {"model": {"id": null, "display_name": "Fable"}}}`.
+fn model_weekly(v: &serde_json::Value) -> Vec<ModelWindow> {
+    let limits = v.get("limits").and_then(|l| l.as_array()).map(Vec::as_slice).unwrap_or_default();
+    limits
+        .iter()
+        .filter(|l| l.get("kind").and_then(|k| k.as_str()) == Some("weekly_scoped"))
+        .filter_map(|l| {
+            let model = l.pointer("/scope/model")?;
+            let name = ["display_name", "id"].iter().find_map(|k| model.get(*k).and_then(|n| n.as_str()))?;
+            Some(ModelWindow {
+                model: name.to_string(),
+                window: UsageWindow {
+                    percent: l.get("percent").and_then(|x| x.as_f64())?,
+                    resets_at: l.get("resets_at").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                },
+            })
+        })
+        .collect()
+}
+
 fn request() -> Outcome {
     let Token { access: token, expires_at, sign_in_ends_at } = match read_token() {
         Ok(Some(t)) => t,
@@ -385,7 +418,7 @@ fn request() -> Outcome {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
         return Outcome::Failed("Unexpected usage response".into());
     };
-    Outcome::Usage(window(&v, "five_hour"), window(&v, "seven_day"), sign_in_ends_at)
+    Outcome::Usage(window(&v, "five_hour"), window(&v, "seven_day"), model_weekly(&v), sign_in_ends_at)
 }
 
 /// Has Claude Code renew its keychain token by making the smallest request it can: Haiku, no tools, no
@@ -508,7 +541,24 @@ mod tests {
     const MIN: i64 = 60_000;
 
     fn ok(five: f64) -> Outcome {
-        Outcome::Usage(Some(UsageWindow { percent: five, resets_at: None }), None, None)
+        Outcome::Usage(Some(UsageWindow { percent: five, resets_at: None }), None, vec![], None)
+    }
+
+    #[test]
+    fn model_weekly_reads_scoped_limits() {
+        let v = serde_json::json!({ "limits": [
+            { "kind": "session", "percent": 10, "resets_at": "2026-12-11T11:00:00Z", "scope": null },
+            { "kind": "weekly_all", "percent": 46, "resets_at": "2026-12-12T16:00:00Z", "scope": null },
+            { "kind": "weekly_scoped", "percent": 72, "resets_at": "2026-12-12T16:00:00Z",
+              "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null } },
+            { "kind": "weekly_scoped", "percent": 5, "scope": { "model": null, "surface": "cowork" } },
+        ] });
+        let fable = UsageWindow { percent: 72.0, resets_at: Some("2026-12-12T16:00:00Z".into()) };
+        assert_eq!(model_weekly(&v), vec![ModelWindow { model: "Fable".into(), window: fable }]);
+        assert_eq!(model_weekly(&serde_json::json!({ "limits": null })), vec![]);
+        // The UI gets the window's fields beside the model's name.
+        let json = serde_json::to_value(&model_weekly(&v)[0]).unwrap();
+        assert_eq!(json, serde_json::json!({ "model": "Fable", "percent": 72.0, "resetsAt": "2026-12-12T16:00:00Z" }));
     }
 
     #[test]
@@ -641,7 +691,7 @@ mod tests {
         let mut at = ends - 3 * DAY;
         let mut get = |ends: i64| {
             at += 10 * MIN;
-            let mut outcome = Some(Outcome::Usage(None, None, Some(ends)));
+            let mut outcome = Some(Outcome::Usage(None, None, vec![], Some(ends)));
             cache.get_with(MIN_AGE_MS, at, || outcome.take().expect("one request"), || panic!("nothing to renew"));
         };
         get(ends);
